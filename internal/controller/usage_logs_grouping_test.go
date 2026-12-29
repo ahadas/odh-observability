@@ -121,6 +121,11 @@ func assertUsageLogsGroupingConfig(t *testing.T, collector *unstructured.Unstruc
 		grouping := slices.Index(processors, "groupbyattrs/maas")
 		batch := slices.Index(processors, "batch")
 		require.NotEqual(t, -1, grouping, "pipeline %s must group MaaS attributes", name)
+		if batch == -1 {
+			// Disk mode batches in each exporter's persistent queue instead of a processor.
+			require.Equal(t, len(processors)-1, grouping, "pipeline %s must end with MaaS grouping when it has no batch processor", name)
+			continue
+		}
 		require.Greater(t, batch, grouping, "pipeline %s must group MaaS attributes before batching", name)
 	}
 }
@@ -135,6 +140,7 @@ func renderUsageLogsCollectorTemplate(t *testing.T) unstructured.Unstructured {
 		"UsageLogsEndpoint":         "https://loki.example.svc.cluster.local:8080/otlp",
 		"UsageLogsExporters":        map[string]string{},
 		"UsageLogsExporterNames":    []string{},
+		"UsageLogsDiskQueue":        false,
 		"UsageLogsCredentialSecret": "",
 		"UsageLogsAttributes":       map[string]string{},
 		"UsageLogsAttributeNames":   []string{},
