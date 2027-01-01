@@ -292,7 +292,12 @@ type UsageLogsQueue struct {
 	// +kubebuilder:validation:Pattern=`^[1-9][0-9]*(Mi|Gi|Ti)$`
 	Size string `json:"size,omitempty"`
 
-	// StorageClassName selects the storage class. Empty uses the cluster default.
+	// StorageClassName selects the storage class for the queue volume. Empty uses
+	// the cluster default. A class that does not exist, or a cluster with no default,
+	// leaves the claim Pending, so the collector pod cannot start and both the local
+	// Loki write and forwarding stop. The claim comes from the StatefulSet's
+	// volumeClaimTemplates, which are immutable: correcting this field does not
+	// update an existing claim, which must be deleted manually.
 	// +optional
 	// +kubebuilder:validation:MaxLength=253
 	// +kubebuilder:validation:Pattern=`^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$`

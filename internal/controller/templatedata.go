@@ -42,6 +42,7 @@ import (
 	discoveryv1 "k8s.io/api/discovery/v1"
 	k8serr "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -178,6 +179,8 @@ func buildTemplateData(ctx context.Context, c client.Client, monitoring *v1alpha
 		"TracesExporterNames":             []string{},
 		"UsageLogsExporters":              make(map[string]string),
 		"UsageLogsExporterNames":          []string{},
+		"UsageLogsQueuedExporterNames":    []string{},
+		"UsageLogsUnqueuedExporterNames":  []string{},
 		"UsageLogsCredentialSecret":       "",
 		"UsageLogsAttributes":             make(map[string]string),
 		"UsageLogsAttributeNames":         []string{},
@@ -757,10 +760,18 @@ func addUsageLogsData(monitoring *v1alpha1.Monitoring, lokiStackName, monitoring
 const (
 	// defaultUsageLogsDiskSize is the per-replica queue volume when usageLogs.queue.size is unset.
 	defaultUsageLogsDiskSize = "2Gi"
-	// usageLogsQueueSize bounds each exporter's persistent queue, counted in batches.
-	// When it is full the collector refuses new records with a retryable error, so the
-	// sender backs off instead of the collector growing without limit.
+	// usageLogsQueueSize is the fallback capacity, in the queue's sizer unit
+	// (requests unless the user set sizer), for a queue whose queue_size is unset
+	// or unusable but whose sizer the user chose. An untouched sending_queue gets
+	// its capacity from the queue volume instead; see usageLogsQueueCapacity.
 	usageLogsQueueSize = 1000
+	// usageLogsQueueRecordSize estimates the on-disk size of one queued record. It
+	// is the same rough 1.2 KB the batch cap uses.
+	usageLogsQueueRecordSize = 1200
+	// usageLogsQueueVolumeHeadroomPercent is the share of the queue volume the
+	// persistent queues may fill. The rest stays free for file_storage compaction,
+	// which rewrites the queue files when the collector rebinds the volume.
+	usageLogsQueueVolumeHeadroomPercent = 80
 	// usageLogsQueueFlushTimeout and usageLogsQueueMinSize shape the batching that
 	// replaces the batch processor in disk mode: batching must happen at the queue,
 	// because a processor batch is memory the sender was already told was delivered.
@@ -786,14 +797,19 @@ func usageLogsDiskQueue(usageLogs *v1alpha1.UsageLogs) bool {
 	return usageLogs != nil && len(usageLogs.Exporters) > 0
 }
 
+// usageLogsQueueVolumeSize resolves usageLogs.queue.size, defaulting when unset.
+func usageLogsQueueVolumeSize(usageLogs *v1alpha1.UsageLogs) string {
+	if usageLogs != nil && usageLogs.Queue != nil && usageLogs.Queue.Size != "" {
+		return usageLogs.Queue.Size
+	}
+	return defaultUsageLogsDiskSize
+}
+
 // addUsageLogsQueueData resolves the disk queue the forwarding exporters use.
 func addUsageLogsQueueData(usageLogs *v1alpha1.UsageLogs, templateData map[string]any) {
-	size := defaultUsageLogsDiskSize
+	size := usageLogsQueueVolumeSize(usageLogs)
 	storageClass := ""
 	if usageLogs != nil && usageLogs.Queue != nil {
-		if usageLogs.Queue.Size != "" {
-			size = usageLogs.Queue.Size
-		}
 		storageClass = usageLogs.Queue.StorageClassName
 	}
 
@@ -818,16 +834,37 @@ func exporterSupportsQueueRetry(exporterName string) bool {
 		slices.Contains(s.AllowedFields, "retry_on_failure")
 }
 
+// usageLogsQueueCapacity returns the per-exporter capacity, in records, for an
+// untouched sending_queue. Every exporter that queues shares the volume, so each
+// gets an equal share of the usable bytes, divided by the estimated record size.
+// An unparseable volume or no queued exporters falls back to usageLogsQueueSize.
+func usageLogsQueueCapacity(volumeSize string, queuedExporters int) int {
+	if queuedExporters < 1 {
+		return usageLogsQueueSize
+	}
+	volume, err := resource.ParseQuantity(volumeSize)
+	if err != nil {
+		return usageLogsQueueSize
+	}
+	usable := volume.Value() * int64(usageLogsQueueVolumeHeadroomPercent) / 100
+	capacity := usable / int64(queuedExporters) / usageLogsQueueRecordSize
+	if capacity < 1 {
+		return 1
+	}
+	return int(capacity)
+}
+
 // withDiskQueue makes an exporter's queue persistent. The exporter keeps any sending_queue
-// tuning the user wrote (queue_size, batch, num_consumers) but cannot turn the queue off or
-// point it elsewhere, and retries never expire: a record the collector acknowledged must
-// stay queued through an outage, not be dropped after the default five minutes.
+// tuning the user wrote (sizer, queue_size, batch, num_consumers) but cannot turn the queue
+// off or point it elsewhere, and retries never expire: a record the collector acknowledged
+// must stay queued through an outage, not be dropped after the default five minutes. An
+// untouched queue is sized in records from the queue volume (defaultQueueSize).
 //
 // Exporters that do not support the queue and retry settings are returned
 // untouched, and the mutated config is re-validated before it is handed back,
 // so the live collector is never replaced by a config the exporter type
 // rejects.
-func withDiskQueue(exporterName, configYAML string) (string, error) {
+func withDiskQueue(exporterName, configYAML string, defaultQueueSize int) (string, error) {
 	config := map[string]any{}
 	if err := yaml.Unmarshal([]byte(configYAML), &config); err != nil {
 		return "", fmt.Errorf("failed to unmarshal exporter config: %w", err)
@@ -855,10 +892,20 @@ func withDiskQueue(exporterName, configYAML string) (string, error) {
 	if consumers, ok := queue["num_consumers"]; ok && nonPositiveNumber(consumers) {
 		queue["num_consumers"] = usageLogsQueueNumConsumers
 	}
-	// A disabled queue may carry a capacity the collector never validated (zero, say);
-	// enabling it makes that capacity invalid, so it is replaced with the default. A
-	// positive capacity of the user's choosing is kept.
-	if size, ok := queue["queue_size"]; !ok || nonPositiveNumber(size) {
+	_, sizerSet := queue["sizer"]
+	_, sizeSet := queue["queue_size"]
+	switch {
+	case !sizerSet && !sizeSet:
+		// The queue is untouched: count records, not requests, and size it from
+		// the volume so an outage can use the disk instead of stopping after a
+		// few thousand requests.
+		queue["sizer"] = "items"
+		queue["queue_size"] = defaultQueueSize
+	case !sizeSet || nonPositiveNumber(queue["queue_size"]):
+		// The user chose the sizer, so the capacity is counted in their unit. A
+		// disabled queue may carry a capacity the collector never validated (zero,
+		// say); enabling it makes that capacity invalid, so it is replaced with
+		// the fallback. A positive capacity of the user's choosing is kept.
 		queue["queue_size"] = usageLogsQueueSize
 	}
 	if userBatch, ok := queue["batch"]; ok {
@@ -1129,6 +1176,8 @@ func queueCapacity(v any) int {
 func addUsageLogsExportersData(usageLogs *v1alpha1.UsageLogs, templateData map[string]any) error {
 	validatedExporters := make(map[string]string)
 	exporterNames := make([]string, 0)
+	queuedNames := make([]string, 0)
+	unqueuedNames := make([]string, 0)
 
 	if len(usageLogs.Exporters) > 0 {
 		var err error
@@ -1142,9 +1191,20 @@ func addUsageLogsExportersData(usageLogs *v1alpha1.UsageLogs, templateData map[s
 		}
 		sort.Strings(exporterNames)
 
+		// Exporters without a persistent queue are batched by a processor in their
+		// own pipeline; the disk-queued ones batch in the queue and must not be.
+		for _, name := range exporterNames {
+			if exporterSupportsQueueRetry(name) {
+				queuedNames = append(queuedNames, name)
+			} else {
+				unqueuedNames = append(unqueuedNames, name)
+			}
+		}
+
 		if disk, _ := templateData["UsageLogsDiskQueue"].(bool); disk {
+			defaultQueueSize := usageLogsQueueCapacity(usageLogsQueueVolumeSize(usageLogs), len(queuedNames))
 			for _, name := range exporterNames {
-				queued, err := withDiskQueue(name, validatedExporters[name])
+				queued, err := withDiskQueue(name, validatedExporters[name], defaultQueueSize)
 				if err != nil {
 					return fmt.Errorf("%w: exporter '%s': %w", errUsageLogsExporterInvalid, name, err)
 				}
@@ -1155,6 +1215,8 @@ func addUsageLogsExportersData(usageLogs *v1alpha1.UsageLogs, templateData map[s
 
 	templateData["UsageLogsExporters"] = validatedExporters
 	templateData["UsageLogsExporterNames"] = exporterNames
+	templateData["UsageLogsQueuedExporterNames"] = queuedNames
+	templateData["UsageLogsUnqueuedExporterNames"] = unqueuedNames
 	templateData["UsageLogsCredentialSecret"] = usageLogs.CredentialSecret
 
 	// Sorted so the rendered processor is byte-stable across reconciles; an

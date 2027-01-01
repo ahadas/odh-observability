@@ -134,21 +134,23 @@ func renderUsageLogsCollectorTemplate(t *testing.T) unstructured.Unstructured {
 	t.Helper()
 
 	resources := renderObservabilityTemplate(t, UsageLogsOpenTelemetryCollectorTemplate, map[string]any{
-		"Namespace":                 "redhat-ods-monitoring",
-		"UsageLogsCollectorName":    "data-science-usage-logs",
-		"UsageLogs":                 true,
-		"UsageLogsEndpoint":         "https://loki.example.svc.cluster.local:8080/otlp",
-		"UsageLogsExporters":        map[string]string{},
-		"UsageLogsExporterNames":    []string{},
-		"UsageLogsDiskQueue":        false,
-		"UsageLogsCredentialSecret": "",
-		"UsageLogsAttributes":       map[string]string{},
-		"UsageLogsAttributeNames":   []string{},
-		"CollectorReplicas":         1,
-		"CollectorCPULimit":         "500m",
-		"CollectorMemoryLimit":      "1Gi",
-		"CollectorCPURequest":       "100m",
-		"CollectorMemoryRequest":    "256Mi",
+		"Namespace":                      "redhat-ods-monitoring",
+		"UsageLogsCollectorName":         "data-science-usage-logs",
+		"UsageLogs":                      true,
+		"UsageLogsEndpoint":              "https://loki.example.svc.cluster.local:8080/otlp",
+		"UsageLogsExporters":             map[string]string{},
+		"UsageLogsExporterNames":         []string{},
+		"UsageLogsQueuedExporterNames":   []string{},
+		"UsageLogsUnqueuedExporterNames": []string{},
+		"UsageLogsDiskQueue":             false,
+		"UsageLogsCredentialSecret":      "",
+		"UsageLogsAttributes":            map[string]string{},
+		"UsageLogsAttributeNames":        []string{},
+		"CollectorReplicas":              1,
+		"CollectorCPULimit":              "500m",
+		"CollectorMemoryLimit":           "1Gi",
+		"CollectorCPURequest":            "100m",
+		"CollectorMemoryRequest":         "256Mi",
 	})
 	require.Len(t, resources, 1)
 	return resources[0]

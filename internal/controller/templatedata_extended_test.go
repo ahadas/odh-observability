@@ -1613,7 +1613,7 @@ flush_interval: 1s
 		t.Fatal("exporterSupportsQueueRetry('file'): want false, the file exporter does not accept queue/retry settings")
 	}
 
-	queued, err := withDiskQueue("file", configYAML)
+	queued, err := withDiskQueue("file", configYAML, usageLogsQueueSize)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1642,7 +1642,7 @@ flush_interval: 1s
 		t.Fatal("exporterSupportsQueueRetry('file/audit'): want false, the file exporter does not accept queue/retry settings")
 	}
 
-	queued, err := withDiskQueue("file/audit", configYAML)
+	queued, err := withDiskQueue("file/audit", configYAML, usageLogsQueueSize)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1670,7 +1670,7 @@ func TestWithDiskQueue_UnknownExporterTypeUntouched(t *testing.T) {
 		t.Fatal("exporterSupportsQueueRetry('somefancyexporter'): want false for an unverified exporter type")
 	}
 
-	queued, err := withDiskQueue("somefancyexporter", configYAML)
+	queued, err := withDiskQueue("somefancyexporter", configYAML, usageLogsQueueSize)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1848,6 +1848,9 @@ func TestValidateExporters_FileCrossFieldRules(t *testing.T) {
 	}
 }
 
+// testDefaultQueueSize stands in for the capacity derived from the volume.
+const testDefaultQueueSize = 1_000_000
+
 // A disabled queue may carry settings that are only valid while it is off. withDiskQueue
 // enables the queue, so unusable queue settings are replaced with defaults and batch
 // settings the collector would refuse on an enabled queue are rejected, while values the
@@ -1858,18 +1861,19 @@ func TestWithDiskQueue_DisabledQueueCapacity(t *testing.T) {
 		queue         string // the sending_queue flow mapping
 		wantErr       string // substring of the rejection, empty when accepted
 		wantSize      any    // expected queue_size
+		wantSizer     any    // expected sizer, "<absent>" for no key, nil when unchecked
 		wantConsumers any    // expected num_consumers, nil when it must stay absent
 	}{
-		"capacity zero":     {queue: "{enabled: false, queue_size: 0}", wantSize: usageLogsQueueSize},
-		"capacity null":     {queue: "{enabled: false, queue_size: null}", wantSize: usageLogsQueueSize},
-		"capacity negative": {queue: "{enabled: false, queue_size: -1}", wantSize: usageLogsQueueSize},
-		"capacity 250":      {queue: "{enabled: false, queue_size: 250}", wantSize: 250},
-		"capacity unset":    {queue: "{enabled: false}", wantSize: usageLogsQueueSize},
+		"capacity zero":     {queue: "{enabled: false, queue_size: 0}", wantSize: usageLogsQueueSize, wantSizer: "<absent>"},
+		"capacity null":     {queue: "{enabled: false, queue_size: null}", wantSize: usageLogsQueueSize, wantSizer: "<absent>"},
+		"capacity negative": {queue: "{enabled: false, queue_size: -1}", wantSize: usageLogsQueueSize, wantSizer: "<absent>"},
+		"capacity 250":      {queue: "{enabled: false, queue_size: 250}", wantSize: 250, wantSizer: "<absent>"},
+		"capacity unset":    {queue: "{enabled: false}", wantSize: testDefaultQueueSize, wantSizer: "items"},
 
-		"consumers zero":     {queue: "{enabled: false, num_consumers: 0}", wantSize: usageLogsQueueSize, wantConsumers: usageLogsQueueNumConsumers},
-		"consumers negative": {queue: "{enabled: false, num_consumers: -2}", wantSize: usageLogsQueueSize, wantConsumers: usageLogsQueueNumConsumers},
-		"consumers null":     {queue: "{enabled: false, num_consumers: null}", wantSize: usageLogsQueueSize, wantConsumers: usageLogsQueueNumConsumers},
-		"consumers 4":        {queue: "{enabled: false, num_consumers: 4}", wantSize: usageLogsQueueSize, wantConsumers: 4},
+		"consumers zero":     {queue: "{enabled: false, num_consumers: 0}", wantSize: testDefaultQueueSize, wantConsumers: usageLogsQueueNumConsumers, wantSizer: "items"},
+		"consumers negative": {queue: "{enabled: false, num_consumers: -2}", wantSize: testDefaultQueueSize, wantConsumers: usageLogsQueueNumConsumers, wantSizer: "items"},
+		"consumers null":     {queue: "{enabled: false, num_consumers: null}", wantSize: testDefaultQueueSize, wantConsumers: usageLogsQueueNumConsumers, wantSizer: "items"},
+		"consumers 4":        {queue: "{enabled: false, num_consumers: 4}", wantSize: testDefaultQueueSize, wantConsumers: 4, wantSizer: "items"},
 
 		"batch sizer requests":      {queue: "{enabled: false, batch: {sizer: requests}}", wantErr: "batch.sizer"},
 		"batch flush_timeout zero":  {queue: "{enabled: false, batch: {flush_timeout: 0s}}", wantErr: "flush_timeout"},
@@ -1879,48 +1883,48 @@ func TestWithDiskQueue_DisabledQueueCapacity(t *testing.T) {
 		"batch max below min":       {queue: "{enabled: false, batch: {min_size: 100, max_size: 50}}", wantErr: "greater or equal"},
 		"batch duplicate keys":      {queue: "{enabled: false, batch: {partition: {metadata_keys: [Tenant, tenant]}}}", wantErr: "repeats"},
 		"batch min above capacity":  {queue: "{enabled: false, sizer: items, queue_size: 250, batch: {min_size: 500}}", wantErr: "queue_size"},
-		"batch sizers differ":       {queue: "{enabled: false, sizer: requests, queue_size: 250, batch: {sizer: items, min_size: 500}}", wantSize: 250},
+		"batch sizers differ":       {queue: "{enabled: false, sizer: requests, queue_size: 250, batch: {sizer: items, min_size: 500}}", wantSize: 250, wantSizer: "requests"},
 		// Unset fields take the collector's values: min_size 8192, and a sizer inherited
 		// from an explicit queue sizer, otherwise items.
 		"batch max below default min":      {queue: "{enabled: false, batch: {max_size: 100}}", wantErr: "greater or equal"},
-		"batch max with explicit min":      {queue: "{enabled: false, batch: {min_size: 10, max_size: 100}}", wantSize: usageLogsQueueSize},
-		"empty batch, default sizers":      {queue: "{enabled: false, batch: {}}", wantSize: usageLogsQueueSize},
+		"batch max with explicit min":      {queue: "{enabled: false, batch: {min_size: 10, max_size: 100}}", wantSize: testDefaultQueueSize, wantSizer: "items"},
+		"empty batch, default sizers":      {queue: "{enabled: false, batch: {}}", wantSize: testDefaultQueueSize, wantSizer: "items"},
 		"inherited items, default min big": {queue: "{enabled: false, sizer: items, batch: {}}", wantErr: "queue_size"},
-		"inherited items, queue holds min": {queue: "{enabled: false, sizer: items, queue_size: 20000, batch: {}}", wantSize: 20000},
+		"inherited items, queue holds min": {queue: "{enabled: false, sizer: items, queue_size: 20000, batch: {}}", wantSize: 20000, wantSizer: "items"},
 		"inherited requests sizer":         {queue: "{enabled: false, sizer: requests, batch: {}}", wantErr: "batch.sizer"},
 		// An absent batch sizer inherits the queue sizer; a present null keeps items.
-		"null batch sizer keeps items":    {queue: "{enabled: false, sizer: requests, batch: {sizer: null}}", wantSize: usageLogsQueueSize},
+		"null batch sizer keeps items":    {queue: "{enabled: false, sizer: requests, batch: {sizer: null}}", wantSize: usageLogsQueueSize, wantSizer: "requests"},
 		"absent batch sizer inherits":     {queue: "{enabled: false, sizer: requests, batch: {}}", wantErr: "batch.sizer"},
-		"null batch sizer, items queue":   {queue: "{enabled: false, sizer: items, queue_size: 20000, batch: {sizer: null}}", wantSize: 20000},
+		"null batch sizer, items queue":   {queue: "{enabled: false, sizer: items, queue_size: 20000, batch: {sizer: null}}", wantSize: 20000, wantSizer: "items"},
 		"null batch sizer still checked":  {queue: "{enabled: false, sizer: items, batch: {sizer: null}}", wantErr: "queue_size"},
 		"null queue sizer is the default": {queue: "{enabled: false, sizer: null, batch: {}}", wantErr: "batch.sizer"},
 		"empty batch sizer rejected":      {queue: "{enabled: false, batch: {sizer: \"\"}}", wantErr: "batch.sizer"},
 		"non-string batch sizer rejected": {queue: "{enabled: false, batch: {sizer: 5}}", wantErr: "batch.sizer"},
 		// The collector loads these fields as integers, truncating a float toward zero,
 		// so every check and the normalization use the truncated value.
-		"fractional capacity below one":     {queue: "{enabled: false, queue_size: 0.5}", wantSize: usageLogsQueueSize},
-		"fractional capacity kept":          {queue: "{enabled: false, queue_size: 250.9}", wantSize: 250.9},
-		"fractional consumers below one":    {queue: "{enabled: false, num_consumers: 0.9}", wantSize: usageLogsQueueSize, wantConsumers: usageLogsQueueNumConsumers},
-		"fractional consumers kept":         {queue: "{enabled: false, num_consumers: 4.7}", wantSize: usageLogsQueueSize, wantConsumers: 4.7},
-		"fractional max not below min":      {queue: "{enabled: false, batch: {min_size: 100.9, max_size: 100.2}}", wantSize: usageLogsQueueSize},
-		"fractional max truncates to unset": {queue: "{enabled: false, batch: {max_size: 0.9}}", wantSize: usageLogsQueueSize},
-		"fractional min truncates to zero":  {queue: "{enabled: false, batch: {min_size: -0.5}}", wantSize: usageLogsQueueSize},
-		"fractional min within capacity":    {queue: "{enabled: false, sizer: items, queue_size: 250.5, batch: {min_size: 250.9}}", wantSize: 250.5},
+		"fractional capacity below one":     {queue: "{enabled: false, queue_size: 0.5}", wantSize: usageLogsQueueSize, wantSizer: "<absent>"},
+		"fractional capacity kept":          {queue: "{enabled: false, queue_size: 250.9}", wantSize: 250.9, wantSizer: "<absent>"},
+		"fractional consumers below one":    {queue: "{enabled: false, num_consumers: 0.9}", wantSize: testDefaultQueueSize, wantConsumers: usageLogsQueueNumConsumers, wantSizer: "items"},
+		"fractional consumers kept":         {queue: "{enabled: false, num_consumers: 4.7}", wantSize: testDefaultQueueSize, wantConsumers: 4.7, wantSizer: "items"},
+		"fractional max not below min":      {queue: "{enabled: false, batch: {min_size: 100.9, max_size: 100.2}}", wantSize: testDefaultQueueSize, wantSizer: "items"},
+		"fractional max truncates to unset": {queue: "{enabled: false, batch: {max_size: 0.9}}", wantSize: testDefaultQueueSize, wantSizer: "items"},
+		"fractional min truncates to zero":  {queue: "{enabled: false, batch: {min_size: -0.5}}", wantSize: testDefaultQueueSize, wantSizer: "items"},
+		"fractional min within capacity":    {queue: "{enabled: false, sizer: items, queue_size: 250.5, batch: {min_size: 250.9}}", wantSize: 250.5, wantSizer: "items"},
 		"fractional min above capacity":     {queue: "{enabled: false, sizer: items, queue_size: 250.5, batch: {min_size: 251.1}}", wantErr: "queue_size"},
 		"fractional max below min":          {queue: "{enabled: false, batch: {min_size: 100, max_size: 99.9}}", wantErr: "greater or equal"},
 		"fractional timeout truncates to 0": {queue: "{enabled: false, batch: {flush_timeout: 0.5}}", wantErr: "flush_timeout"},
 		"out of range min rejected":         {queue: "{enabled: false, batch: {min_size: 1e30}}", wantErr: "out of range"},
-		"out of range capacity replaced":    {queue: "{enabled: false, queue_size: 1e30}", wantSize: usageLogsQueueSize},
+		"out of range capacity replaced":    {queue: "{enabled: false, queue_size: 1e30}", wantSize: usageLogsQueueSize, wantSizer: "<absent>"},
 		// A present null decodes as zero (DecodeNil); only an absent key keeps the default.
-		"null min lets max stay small":      {queue: "{enabled: false, batch: {min_size: null, max_size: 500}}", wantSize: usageLogsQueueSize},
+		"null min lets max stay small":      {queue: "{enabled: false, batch: {min_size: null, max_size: 500}}", wantSize: testDefaultQueueSize, wantSizer: "items"},
 		"absent min, small max rejected":    {queue: "{enabled: false, batch: {max_size: 500}}", wantErr: "greater or equal"},
-		"null max is unbounded":             {queue: "{enabled: false, batch: {max_size: null}}", wantSize: usageLogsQueueSize},
-		"null min, items queue holds it":    {queue: "{enabled: false, sizer: items, queue_size: 250, batch: {min_size: null}}", wantSize: 250},
+		"null max is unbounded":             {queue: "{enabled: false, batch: {max_size: null}}", wantSize: testDefaultQueueSize, wantSizer: "items"},
+		"null min, items queue holds it":    {queue: "{enabled: false, sizer: items, queue_size: 250, batch: {min_size: null}}", wantSize: 250, wantSizer: "items"},
 		"absent min, items queue too small": {queue: "{enabled: false, sizer: items, queue_size: 250, batch: {}}", wantErr: "queue_size"},
-		"batch valid":                       {queue: "{enabled: false, queue_size: 250, batch: {sizer: items, flush_timeout: 2s, min_size: 100, max_size: 200}}", wantSize: 250},
+		"batch valid":                       {queue: "{enabled: false, queue_size: 250, batch: {sizer: items, flush_timeout: 2s, min_size: 100, max_size: 200}}", wantSize: 250, wantSizer: "<absent>"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			out, err := withDiskQueue("otlphttp/hub", head+"sending_queue: "+tc.queue+"\n")
+			out, err := withDiskQueue("otlphttp/hub", head+"sending_queue: "+tc.queue+"\n", testDefaultQueueSize)
 			if tc.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 					t.Fatalf("want rejection containing %q, got %v", tc.wantErr, err)
@@ -1941,6 +1945,16 @@ func TestWithDiskQueue_DisabledQueueCapacity(t *testing.T) {
 			if queue["queue_size"] != tc.wantSize {
 				t.Errorf("queue_size: want %v, got %v", tc.wantSize, queue["queue_size"])
 			}
+			if tc.wantSizer != nil {
+				sizer, present := queue["sizer"]
+				if tc.wantSizer == "<absent>" {
+					if present {
+						t.Errorf("sizer must stay unset, got %v", sizer)
+					}
+				} else if !present || sizer != tc.wantSizer {
+					t.Errorf("sizer: want %v, got %v (present=%v)", tc.wantSizer, sizer, present)
+				}
+			}
 			if got, present := queue["num_consumers"]; present != (tc.wantConsumers != nil) || (present && got != tc.wantConsumers) {
 				t.Errorf("num_consumers: want %v, got %v (present=%v)", tc.wantConsumers, got, present)
 			}
@@ -1959,7 +1973,7 @@ func TestWithDiskQueue_DisabledBatchIsNotValidated(t *testing.T) {
 		"enabled unset": "{batch: {flush_timeout: 0s}}",
 	} {
 		t.Run("zero timeout rejected, "+name, func(t *testing.T) {
-			_, err := withDiskQueue("otlphttp/hub", head+"sending_queue: "+queue+"\n")
+			_, err := withDiskQueue("otlphttp/hub", head+"sending_queue: "+queue+"\n", testDefaultQueueSize)
 			if err == nil || !strings.Contains(err.Error(), "flush_timeout") {
 				t.Fatalf("want flush_timeout rejection, got %v", err)
 			}
@@ -1967,7 +1981,7 @@ func TestWithDiskQueue_DisabledBatchIsNotValidated(t *testing.T) {
 	}
 
 	t.Run("zero timeout accepted when disabled", func(t *testing.T) {
-		out, err := withDiskQueue("otlphttp/hub", head+"sending_queue: {batch: {enabled: false, flush_timeout: 0s}}\n")
+		out, err := withDiskQueue("otlphttp/hub", head+"sending_queue: {batch: {enabled: false, flush_timeout: 0s}}\n", testDefaultQueueSize)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1986,7 +2000,7 @@ func TestWithDiskQueue_DisabledBatchIsNotValidated(t *testing.T) {
 	})
 
 	t.Run("non-boolean enabled rejected", func(t *testing.T) {
-		_, err := withDiskQueue("otlphttp/hub", head+"sending_queue: {batch: {enabled: \"no\"}}\n")
+		_, err := withDiskQueue("otlphttp/hub", head+"sending_queue: {batch: {enabled: \"no\"}}\n", testDefaultQueueSize)
 		if err == nil || !strings.Contains(err.Error(), "enabled") {
 			t.Fatalf("want enabled rejection, got %v", err)
 		}
@@ -2052,5 +2066,29 @@ func TestValidateExporters_FileNullScalars(t *testing.T) {
 		"file": {Raw: []byte(`{"path":"/tmp/out.json","append":null,"rotation":{},"create_directory":null,"directory_permissions":null}`)},
 	}); err != nil {
 		t.Errorf("null append/create_directory/directory_permissions must not conflict with other fields: %v", err)
+	}
+}
+
+// An untouched sending_queue is sized from the queue volume: each exporter that
+// queues gets an equal share of the usable bytes, in records, rather than the
+// fixed request count that would leave most of the volume unused.
+func TestUsageLogsQueueCapacity(t *testing.T) {
+	for name, tc := range map[string]struct {
+		volume    string
+		exporters int
+		want      int
+	}{
+		"default volume, one exporter": {"2Gi", 1, 1431655},
+		"shared by two exporters":      {"2Gi", 2, 715827},
+		"custom volume":                {"1Gi", 1, 715827},
+		"tiny volume":                  {"1Mi", 1, 699},
+		"no queued exporters":          {"2Gi", 0, usageLogsQueueSize},
+		"unparseable volume":           {"bogus", 1, usageLogsQueueSize},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := usageLogsQueueCapacity(tc.volume, tc.exporters); got != tc.want {
+				t.Errorf("usageLogsQueueCapacity(%q, %d) = %d, want %d", tc.volume, tc.exporters, got, tc.want)
+			}
+		})
 	}
 }

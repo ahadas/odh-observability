@@ -1960,6 +1960,8 @@ func TestLokiStackTemplatesCarryComponentLabel(t *testing.T) {
 		"UsageLogsEndpoint":                    "https://usage-logs.example.com/otlp",
 		"UsageLogsCredentialSecret":            "",
 		"UsageLogsExporterNames":               []string{},
+		"UsageLogsQueuedExporterNames":         []string{},
+		"UsageLogsUnqueuedExporterNames":       []string{},
 		"UsageLogsDiskQueue":                   false,
 		"UsageLogsAttributeNames":              []string{},
 		"CollectorReplicas":                    1,

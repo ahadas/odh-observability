@@ -204,6 +204,7 @@ func TestUsageLogsDelivery_UserQueueTuningIsKeptButCannotDisableDurability(t *te
 	require.Equal(t, "file_storage", queue["storage"])
 	require.Equal(t, false, queue["wait_for_result"], "wait_for_result cannot be paired with persistent storage")
 	require.EqualValues(t, 250, queue["queue_size"], "the user's sizing is theirs to choose")
+	require.NotContains(t, queue, "sizer", "a queue_size the user set keeps the default request unit")
 
 	retry := asMap(t, hub["retry_on_failure"])
 	require.Equal(t, true, retry["enabled"])
@@ -336,4 +337,107 @@ func TestUsageLogsDelivery_DebugExporterIsNotGivenAQueue(t *testing.T) {
 func TestUsageLogsDelivery_NoCollectorYetIsNotAnError(t *testing.T) {
 	_, cli := renderUsageLogsDelivery(t, usageLogsDeliverySpec(nil))
 	require.False(t, usageLogsCollectorExists(t, cli), "rendering must not create the object: the reconciler applies it")
+}
+
+// An untouched queue counts records, not requests, and is sized from the volume,
+// so an outage can use the disk instead of stopping after a fixed request count.
+func TestUsageLogsDelivery_DefaultQueueSizedFromVolume(t *testing.T) {
+	collector, _ := renderUsageLogsDelivery(t, usageLogsDeliverySpec(nil))
+	queue := asMap(t, nestedMap(t, collector, "spec", "config", "exporters", "otlphttp/audit")["sending_queue"])
+
+	require.Equal(t, "items", queue["sizer"], "an untouched queue must count records, not requests")
+	require.EqualValues(t, 1431655, queue["queue_size"], "2Gi less compaction headroom, in 1.2 KB records")
+}
+
+// The queue volume is shared by every exporter that queues, so each gets an
+// equal share of it rather than the whole volume.
+func TestUsageLogsDelivery_QueueCapacitySharedByExporters(t *testing.T) {
+	usageLogs := usageLogsDeliverySpec(nil)
+	usageLogs.Exporters["otlphttp/hub"] = rawExt(`{"endpoint":"https://hub.example.com/otlp"}`)
+
+	collector, _ := renderUsageLogsDelivery(t, usageLogs)
+	for _, name := range []string{"otlphttp/audit", "otlphttp/hub"} {
+		queue := asMap(t, nestedMap(t, collector, "spec", "config", "exporters", name)["sending_queue"])
+		require.Equal(t, "items", queue["sizer"])
+		require.EqualValues(t, 715827, queue["queue_size"], "%s gets half the volume", name)
+	}
+}
+
+// Choosing a sizer is the user's choice of capacity unit; only queue_size then
+// falls back to the fixed default.
+func TestUsageLogsDelivery_UserSizerKeepsFallbackCapacity(t *testing.T) {
+	usageLogs := usageLogsDeliverySpec(nil)
+	usageLogs.Exporters = map[string]runtime.RawExtension{
+		"otlphttp/hub": rawExt(`{"endpoint":"https://hub.example.com/otlp","sending_queue":{"sizer":"items"}}`),
+	}
+
+	collector, _ := renderUsageLogsDelivery(t, usageLogs)
+	queue := asMap(t, nestedMap(t, collector, "spec", "config", "exporters", "otlphttp/hub")["sending_queue"])
+
+	require.Equal(t, "items", queue["sizer"])
+	require.EqualValues(t, usageLogsQueueSize, queue["queue_size"])
+}
+
+// Kafka is not queue-capable, so on its own it gets a pipeline that batches in
+// memory. Batching must be defined even without the local Loki pipeline.
+func TestUsageLogsDelivery_KafkaAloneUsesBatchedPipeline(t *testing.T) {
+	usageLogs := usageLogsDeliverySpec(nil)
+	usageLogs.Storage = nil
+	usageLogs.Exporters = map[string]runtime.RawExtension{
+		"kafka/audit": {Raw: []byte(`{"brokers":["kafka.example.com:9093"],"logs":{"topic":"usage-logs"}}`)},
+	}
+
+	collector, _ := renderUsageLogsDelivery(t, usageLogs)
+	config := nestedMap(t, collector, "spec", "config")
+
+	kafka := asMap(t, asMap(t, config["exporters"])["kafka/audit"])
+	require.NotContains(t, kafka, "sending_queue")
+	require.NotContains(t, kafka, "retry_on_failure")
+
+	require.Contains(t, asMap(t, config["processors"]), "batch")
+	pipelines, _, _ := unstructured.NestedMap(config, "service", "pipelines")
+	require.NotContains(t, pipelines, "logs")
+	require.NotContains(t, pipelines, "logs/remote")
+	unqueued, ok := pipelines["logs/remote_unqueued"].(map[string]any)
+	require.True(t, ok, "the unqueued forwarding pipeline must render")
+	exporters, _, _ := unstructured.NestedStringSlice(unqueued, "exporters")
+	require.Equal(t, []string{"kafka/audit"}, exporters)
+	processors, _, _ := unstructured.NestedStringSlice(unqueued, "processors")
+	require.Contains(t, processors, "batch")
+	require.Equal(t, "batch", processors[len(processors)-1], "batch must be the last processor")
+}
+
+// A Kafka exporter and an OTLP exporter go to separate pipelines: the OTLP one
+// batches in its persistent queue, Kafka in the batch processor.
+func TestUsageLogsDelivery_KafkaAndOTLPUseSeparatePipelines(t *testing.T) {
+	usageLogs := usageLogsDeliverySpec(nil)
+	usageLogs.Exporters = map[string]runtime.RawExtension{
+		"kafka/audit":  {Raw: []byte(`{"brokers":["kafka.example.com:9093"],"logs":{"topic":"usage-logs"}}`)},
+		"otlphttp/hub": {Raw: []byte(`{"endpoint":"https://hub.example.com/otlp"}`)},
+	}
+
+	collector, _ := renderUsageLogsDelivery(t, usageLogs)
+	config := nestedMap(t, collector, "spec", "config")
+	pipelines, _, _ := unstructured.NestedMap(config, "service", "pipelines")
+
+	queued, ok := pipelines["logs/remote"].(map[string]any)
+	require.True(t, ok)
+	exporters, _, _ := unstructured.NestedStringSlice(queued, "exporters")
+	require.Equal(t, []string{"otlphttp/hub"}, exporters)
+	processors, _, _ := unstructured.NestedStringSlice(queued, "processors")
+	require.NotContains(t, processors, "batch")
+
+	unqueued, ok := pipelines["logs/remote_unqueued"].(map[string]any)
+	require.True(t, ok)
+	exporters, _, _ = unstructured.NestedStringSlice(unqueued, "exporters")
+	require.Equal(t, []string{"kafka/audit"}, exporters)
+	processors, _, _ = unstructured.NestedStringSlice(unqueued, "processors")
+	require.Contains(t, processors, "batch")
+
+	kafka := asMap(t, asMap(t, config["exporters"])["kafka/audit"])
+	require.NotContains(t, kafka, "sending_queue")
+	hub := asMap(t, asMap(t, config["exporters"])["otlphttp/hub"])
+	queue := asMap(t, hub["sending_queue"])
+	require.Equal(t, "items", queue["sizer"])
+	require.EqualValues(t, 1431655, queue["queue_size"], "kafka takes no share of the queue volume")
 }
